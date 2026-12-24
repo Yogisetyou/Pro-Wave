@@ -102,8 +102,26 @@ enum Drag {
     },
 }
 
+/// How the Piano Roll colours each note (View > Note Colors).
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum NoteColorMode {
+    /// Logic's default: green when soft, yellow, then red when hard.
+    #[default]
+    Velocity,
+    /// One hue per pitch class, so the same note looks the same in every octave.
+    Pitch,
+}
+
+/// The fill colour of a note by its pitch class: the twelve hues are spread evenly round the wheel.
+pub(crate) fn pitch_color(pitch: u8) -> Color32 {
+    let hue = f32::from(pitch % 12) / 12.0;
+    egui::ecolor::Hsva::new(hue, 0.55, 0.9, 1.0).into()
+}
+
 pub struct PianoView {
     tool: Tool,
+    /// Note colour mode, chosen in View > Note Colors.
+    note_color: NoteColorMode,
     /// Pitch currently sounding because of the mouse (key press or note edit).
     held: Option<u8>,
     /// Fit the region to the width of the editor on the next frame.
@@ -133,6 +151,7 @@ impl Default for PianoView {
     fn default() -> Self {
         Self {
             tool: Tool::Pointer,
+            note_color: NoteColorMode::default(),
             held: None,
             fit: true,
             vel_drag: None,
@@ -434,7 +453,10 @@ fn toolbar(
             v.fit = true;
             ui.close();
         }
-        todo_item(ui, tr("Note Colors"));
+        ui.separator();
+        ui.label(tr("Note Colors"));
+        ui.radio_value(&mut v.note_color, NoteColorMode::Velocity, tr("Velocity"));
+        ui.radio_value(&mut v.note_color, NoteColorMode::Pitch, tr("Pitch"));
     });
 
     // Tool buttons: Pointer / Pencil (shortcuts: Esc and P).
@@ -1523,7 +1545,10 @@ pub fn show(ui: &mut Ui, p: &mut Project, s: &mut UiState) {
         }
         let selected = v.selected.contains(&i);
         // Logic draws a note with a light edge of its velocity colour around a deeper body.
-        let color = velocity_color(n.vel);
+        let color = match v.note_color {
+            NoteColorMode::Velocity => velocity_color(n.vel),
+            NoteColorMode::Pitch => pitch_color(n.pitch),
+        };
         let (fill, edge) = if selected {
             (NOTE_SEL, Color32::WHITE)
         } else {
@@ -1748,5 +1773,22 @@ mod tests {
         // Nothing to scroll, or no size yet.
         assert_eq!(thumb_len(400.0, 0.0, 0.0), 400.0);
         assert_eq!(thumb_len(400.0, f32::NAN, 200.0), 400.0);
+    }
+}
+
+#[cfg(test)]
+mod note_color_tests {
+    use super::*;
+
+    #[test]
+    fn same_pitch_class_has_the_same_colour_in_every_octave() {
+        assert_eq!(pitch_color(60), pitch_color(72));
+        assert_eq!(pitch_color(60), pitch_color(48));
+        assert_ne!(pitch_color(60), pitch_color(61));
+    }
+
+    #[test]
+    fn default_mode_is_velocity() {
+        assert!(PianoView::default().note_color == NoteColorMode::Velocity);
     }
 }
