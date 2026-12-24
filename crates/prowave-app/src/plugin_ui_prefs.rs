@@ -5,11 +5,12 @@ use std::path::{Path, PathBuf};
 /// The view a hosted plug-in opens in (Logic Pro: View > Controls or View > Editor).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum PluginUiMode {
-    /// Normalized egui sliders built from the plug-in's parameter metadata. The default: the
-    /// portable view that works on every platform.
-    #[default]
+    /// Normalized egui sliders built from the plug-in's parameter metadata: the view for a
+    /// plug-in with no window of its own, and the choice when the user picks Controls.
     Sliders,
-    /// The plug-in's own window, where the host can provide it.
+    /// The plug-in's own window, where the host can provide it. The default: a plug-in is shown
+    /// the way its maker designed it, and falls back to sliders where no window is available.
+    #[default]
     Editor,
 }
 
@@ -35,7 +36,7 @@ impl PluginUiMode {
     }
 }
 
-/// The saved choice, or sliders when nothing is saved (or the file cannot be read).
+/// The saved choice, or the plug-in's own editor when nothing is saved (or the file cannot be read).
 pub(crate) fn load() -> PluginUiMode {
     file().map_or_else(PluginUiMode::default, |f| {
         f.parent().map_or_else(PluginUiMode::default, load_from)
@@ -80,8 +81,8 @@ mod tests {
     use super::{load_from, save_to, PluginUiMode};
 
     #[test]
-    fn sliders_are_the_default() {
-        assert_eq!(PluginUiMode::default(), PluginUiMode::Sliders);
+    fn the_plug_in_editor_is_the_default() {
+        assert_eq!(PluginUiMode::default(), PluginUiMode::Editor);
     }
 
     #[test]
@@ -93,11 +94,8 @@ mod tests {
 
     #[test]
     fn unknown_or_empty_text_keeps_the_default() {
-        assert_eq!(PluginUiMode::parse(""), PluginUiMode::Sliders);
-        assert_eq!(
-            PluginUiMode::parse("mode=nonsense\n"),
-            PluginUiMode::Sliders
-        );
+        assert_eq!(PluginUiMode::parse(""), PluginUiMode::Editor);
+        assert_eq!(PluginUiMode::parse("mode=nonsense\n"), PluginUiMode::Editor);
     }
 
     #[test]

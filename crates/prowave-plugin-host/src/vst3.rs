@@ -88,6 +88,9 @@ const IID_RUNLOOP: Tuid = iid(0x18C3_5366, 0x9776_4F1A, 0x9C5B_8385, 0x7A87_1389
 /// `kPlatformTypeX11EmbedWindowID` from the VST3 SDK's `iplugview.h`.
 #[cfg(target_os = "linux")]
 pub(crate) const VST3_X11_PLATFORM: &CStr = c"X11EmbedWindowID";
+/// `kPlatformTypeHWND` from the VST3 SDK's `iplugview.h`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const VST3_HWND_PLATFORM: &CStr = c"HWND";
 
 /// Any VST3 object: a pointer to its table of functions.
 type Object = *mut *const c_void;
@@ -2473,7 +2476,7 @@ impl Backend for Vst3Backend {
     fn main_has_editor(&self) -> bool {
         // The view is made when it is first shown (making it needs the main thread's run
         // loop); until then a controller is taken to have one.
-        cfg!(any(target_os = "macos", target_os = "linux")) && !self.controller.is_null()
+        cfg!(any(target_os = "macos", target_os = "linux", windows)) && !self.controller.is_null()
     }
 
     // On Windows `EditorParent` has no variants, so nothing can be opened and the rest is
@@ -2490,6 +2493,8 @@ impl Backend for Vst3Backend {
             crate::EditorParent::X11 { window, .. } => {
                 (window as usize as *mut c_void, VST3_X11_PLATFORM)
             }
+            #[cfg(windows)]
+            crate::EditorParent::Win32(hwnd) => (hwnd, VST3_HWND_PLATFORM),
         };
         let ctl = self.controller()?;
         // SAFETY: the controller's and the view's functions on the main thread, in VST3's

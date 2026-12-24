@@ -570,12 +570,18 @@ impl ClapX11Window {
     }
 }
 
+/// CLAP's Win32 window API id, from `CLAP_WINDOW_API_WIN32` in `clap/ext/gui.h`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const CLAP_WIN32_API: &CStr = c"win32";
+
 /// The window API this system's plug-in views use (none on other systems).
 #[cfg(target_os = "macos")]
 const WINDOW_API: Option<&CStr> = Some(c"cocoa");
 #[cfg(target_os = "linux")]
 const WINDOW_API: Option<&CStr> = Some(CLAP_X11_API);
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+const WINDOW_API: Option<&CStr> = Some(CLAP_WIN32_API);
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 const WINDOW_API: Option<&CStr> = None;
 
 /// # Safety
@@ -999,6 +1005,8 @@ impl Backend for ClapBackend {
             EditorParent::X11 { window, .. } => {
                 ClapX11Window(window as std::os::raw::c_ulong).handle()
             }
+            #[cfg(windows)]
+            EditorParent::Win32(hwnd) => hwnd,
         };
         let api = WINDOW_API?;
         // SAFETY: a non-null extension is static data of the plug-in.
@@ -1168,6 +1176,11 @@ impl Drop for ClapBackend {
 mod tests {
     use super::{ClapX11Window, CLAP_X11_API};
     use std::os::raw::c_ulong;
+
+    #[test]
+    fn clap_names_the_win32_window_api() {
+        assert_eq!(super::CLAP_WIN32_API.to_bytes(), b"win32");
+    }
 
     #[test]
     fn clap_uses_the_x11_window_api() {

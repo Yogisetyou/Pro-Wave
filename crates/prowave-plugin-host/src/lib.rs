@@ -46,6 +46,9 @@ pub(crate) enum EditorParent {
         _display: *mut std::ffi::c_void,
         window: u64,
     },
+    /// The child window of Pro Wave's own editor window (CLAP `win32`, VST3 `HWND`).
+    #[cfg(windows)]
+    Win32(*mut std::ffi::c_void),
 }
 
 #[cfg(target_os = "macos")]
@@ -61,6 +64,8 @@ mod song_position;
 mod vst3;
 
 pub use song_position::SongPosition;
+#[cfg(windows)]
+mod win32;
 #[cfg(target_os = "linux")]
 pub(crate) mod x11;
 
@@ -207,6 +212,9 @@ struct Shared {
     backend: Box<dyn Backend>,
     info: PluginInfo,
     params: Vec<ParamInfo>,
+    /// The plug-in's window, made on the first open. Only the UI thread touches it.
+    #[cfg(windows)]
+    editor: Mutex<Option<crate::win32::Window>>,
     /// The positions as the main thread last knew them.
     values: Mutex<Vec<f32>>,
     to_audio: Mutex<rtrb::Producer<(u32, f32)>>,
@@ -231,6 +239,83 @@ pub(crate) struct LocalInstance(Arc<Shared>);
 pub(crate) struct LocalProcessor(Arc<Shared>);
 
 impl LocalInstance {
+    /// Whether the plug-in has a window in this process. Only Windows hosts its editors here;
+    /// on other systems the editor runs in the plug-in's own process (see `sandbox`).
+    #[cfg(windows)]
+    fn has_editor(&self) -> bool {
+        self.backend().main_has_editor()
+    }
+
+    #[cfg(not(windows))]
+    fn has_editor(&self) -> bool {
+        false
+    }
+
+    /// Makes the plug-in's window on the first open, then shows it with `title`.
+    #[cfg(windows)]
+    fn open_editor(&self, title: &str) {
+        let mut slot = self
+            .0
+            .editor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            let Some(window) = crate::win32::Window::new(title) else {
+                return;
+            };
+            let Some((width, height)) = self.backend().main_editor_open(window.editor_parent())
+            else {
+                return;
+            };
+            window.set_plugin_size(width, height);
+            *slot = Some(window);
+        }
+        if let Some(window) = slot.as_ref() {
+            window.set_title(title);
+            window.show();
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn open_editor(&self, _title: &str) {}
+
+    #[cfg(windows)]
+    fn close_editor(&self) {
+        let slot = self
+            .0
+            .editor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(window) = slot.as_ref() {
+            window.hide();
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn close_editor(&self) {}
+
+    /// Whether the window is on screen; also passes on the size the plug-in asked for.
+    #[cfg(windows)]
+    fn editor_open(&self) -> bool {
+        let slot = self
+            .0
+            .editor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(window) = slot.as_ref() else {
+            return false;
+        };
+        if let Some((width, height)) = self.backend().main_editor_resized() {
+            window.set_plugin_size(width, height);
+        }
+        window.is_visible()
+    }
+
+    #[cfg(not(windows))]
+    fn editor_open(&self) -> bool {
+        false
+    }
+
     fn new(backend: Box<dyn Backend>, info: PluginInfo) -> Self {
         let params = backend.params();
         let values = (0..params.len()).map(|i| backend.main_param(i)).collect();
@@ -240,6 +325,8 @@ impl LocalInstance {
             backend,
             info,
             params,
+            #[cfg(windows)]
+            editor: Mutex::new(None),
             values: Mutex::new(values),
             to_audio: Mutex::new(tx),
             audio: UnsafeCell::new(AudioSide {
@@ -542,7 +629,7 @@ impl Instance {
     /// own).
     pub fn has_editor(&self) -> bool {
         match &self.0 {
-            Kind::Local(_) => false,
+            Kind::Local(x) => x.has_editor(),
             #[cfg(unix)]
             Kind::Remote(x) => x.has_editor(),
         }
@@ -552,7 +639,7 @@ impl Instance {
     /// the power button lit unless `bypassed`.
     pub fn open_editor(&self, title: &str, bypassed: bool) {
         match &self.0 {
-            Kind::Local(_) => {}
+            Kind::Local(x) => x.open_editor(title),
             #[cfg(unix)]
             Kind::Remote(x) => x.open_editor(title, bypassed),
         }
@@ -561,7 +648,7 @@ impl Instance {
 
     pub fn close_editor(&self) {
         match &self.0 {
-            Kind::Local(_) => {}
+            Kind::Local(x) => x.close_editor(),
             #[cfg(unix)]
             Kind::Remote(x) => x.close_editor(),
         }
@@ -570,7 +657,7 @@ impl Instance {
     /// Whether the plug-in's own window is on screen.
     pub fn editor_open(&self) -> bool {
         match &self.0 {
-            Kind::Local(_) => false,
+            Kind::Local(x) => x.editor_open(),
             #[cfg(unix)]
             Kind::Remote(x) => x.editor_open(),
         }
