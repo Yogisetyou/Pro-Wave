@@ -354,9 +354,36 @@ impl AudioClip {
     }
 }
 
+/// A MIDI note for a hosted instrument, for the block it starts in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HostedNote {
+    /// Frame within the block, from 0.
+    pub frame: u32,
+    /// Note on (true) or note off (false).
+    pub on: bool,
+    pub key: u8,
+    pub channel: u8,
+    /// From 0 to 1.
+    pub velocity: f32,
+}
+
+/// An instrument plug-in the engine plays on a track: it takes the track's notes and makes the
+/// track's sound. The app owns the plug-in's window and settings; the engine only needs this.
+pub trait HostedInstrument: Send {
+    /// The notes of the next [`HostedInstrument::process`] call, sorted by frame.
+    fn set_notes(&mut self, notes: &[HostedNote]);
+    /// One block in place, at the block's size.
+    fn process(&mut self, left: &mut [f32], right: &mut [f32]);
+}
+
 /// UI -> engine messages. Heap payloads are boxed so the queue slot stays small; the old
 /// payload travels back through the garbage queue so it is freed off the audio thread.
 pub enum Command {
+    /// Plays `instrument` on `track` instead of its synth patch (`None` takes it away).
+    SetTrackHostedInstrument {
+        track: u16,
+        instrument: Option<Box<dyn HostedInstrument>>,
+    },
     Play,
     /// Clicks `clicks` times, `beats_per_click` quarter notes apart, then plays from where
     /// the playhead is (Logic: Count-in). Pause or Stop cancels it.
@@ -591,6 +618,8 @@ pub struct CaptureSink {
 }
 
 pub enum Garbage {
+    /// A track's replaced hosted instrument, dropped on the UI thread.
+    Hosted(Box<dyn HostedInstrument>),
     Song(Box<Song>),
     Notes(Vec<NoteEvent>),
     Controls(Vec<ControlEvent>),
@@ -866,6 +895,8 @@ pub struct EngineCore {
     track_audible: Vec<bool>,
     track_patch: Vec<SynthPatch>,
     track_external: Vec<bool>,
+    /// The hosted instrument of each track, if it plays one.
+    hosted: Vec<Option<Box<dyn HostedInstrument>>>,
     /// SoundFont instruments per track (`None`: the track plays its synth patch).
     sf: Vec<Option<Box<SfPlayer>>>,
     /// The tracks that have a SoundFont instrument, rendered every frame.
@@ -1024,6 +1055,7 @@ impl EngineCore {
             track_audible: vec![true; MAX_TRACKS],
             track_patch: vec![SynthPatch::default(); MAX_TRACKS],
             track_external: vec![false; MAX_TRACKS],
+            hosted: (0..MAX_TRACKS).map(|_| None).collect(),
             sf: (0..MAX_TRACKS).map(|_| None).collect(),
             sf_tracks: Vec::with_capacity(MAX_TRACKS),
             sf_notes: [SfNote::default(); MAX_SF_NOTES],
@@ -1955,6 +1987,17 @@ impl EngineCore {
                     let old = std::mem::replace(&mut self.song.controls, controls);
                     let _ = self.trash.push(Garbage::Controls(old));
                     self.next_control = self.song.controls.partition_point(|c| c.beat < self.beat);
+                }
+                Command::SetTrackHostedInstrument { track, instrument } => {
+                    let t = track as usize;
+                    if let Some(slot) = self.hosted.get_mut(t) {
+                        let old = std::mem::replace(slot, instrument);
+                        if let Some(old) = old {
+                            let _ = self.trash.push(Garbage::Hosted(old));
+                        }
+                    } else if let Some(instrument) = instrument {
+                        let _ = self.trash.push(Garbage::Hosted(instrument));
+                    }
                 }
                 Command::SetNotes(notes) => {
                     let old = std::mem::replace(&mut self.song.notes, notes);
