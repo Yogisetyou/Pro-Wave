@@ -77,6 +77,8 @@ const IID_CONNECTION: Tuid = iid(0x70A4_156F, 0x6E6E_4026, 0x9891_48BF, 0xAA60_D
 const IID_STREAM: Tuid = iid(0xC3BF_6EA2, 0x3099_4752, 0x9B6B_F990, 0x1EE3_3E9B);
 const IID_CHANGES: Tuid = iid(0xA477_9663, 0x0BB6_4A56, 0xB443_84A8, 0x466F_EB9D);
 const IID_QUEUE: Tuid = iid(0x0126_3A18, 0xED07_4F6F, 0x98C9_D356, 0x4686_F9BA);
+/// `IEventList` from the VST3 SDK's `ivsteventlist.h`.
+const IID_EVENT_LIST: Tuid = iid(0x3A2C_4214, 0x3463_49FE, 0xB2C4_F397, 0xB969_5A44);
 const IID_HOST: Tuid = iid(0x58E5_95CC, 0xDB2D_4969, 0x8B6A_AF8C, 0x36A6_64E5);
 const IID_HANDLER: Tuid = iid(0x93A0_BEA3, 0x0BD0_45DB, 0x8E89_0B0C, 0xC1E4_6AC6);
 const IID_FRAME: Tuid = iid(0x367F_AF01, 0xAFA9_4693, 0x8D4D_A2A0, 0xED08_82A3);
@@ -667,6 +669,107 @@ unsafe extern "system" fn changes_add(_: Object, _: *const u32, _: *mut i32) -> 
     std::ptr::null_mut()
 }
 
+/// `Vst::Event` for a note on (`kNoteOnEvent`) or note off (`kNoteOffEvent`), in the SDK's layout:
+/// the common header, then the note's fields in the union's space.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NoteEventRaw {
+    bus: i32,
+    sample_offset: i32,
+    ppq: f64,
+    flags: u16,
+    kind: u16,
+    channel: i16,
+    pitch: i16,
+    tuning: f32,
+    velocity: f32,
+    length: i32,
+    note_id: i32,
+}
+
+#[repr(C)]
+struct EventListTable {
+    unknown: Unknown,
+    count: unsafe extern "system" fn(Object) -> i32,
+    get: unsafe extern "system" fn(Object, i32, *mut NoteEventRaw) -> TResult,
+    add: unsafe extern "system" fn(Object, *const NoteEventRaw) -> TResult,
+}
+
+/// An `IEventList`: the note events of one block, in time order.
+#[repr(C)]
+struct EventList {
+    table: *const EventListTable,
+    count: i32,
+    notes: [NoteEventRaw; MAX_CHANGES],
+}
+
+impl EventList {
+    fn new() -> Self {
+        Self {
+            table: &EVENT_LIST_TABLE,
+            count: 0,
+            notes: [NoteEventRaw {
+                bus: 0,
+                sample_offset: 0,
+                ppq: 0.0,
+                flags: 0,
+                kind: 0,
+                channel: 0,
+                pitch: 0,
+                tuning: 0.0,
+                velocity: 0.0,
+                length: 0,
+                note_id: -1,
+            }; MAX_CHANGES],
+        }
+    }
+}
+
+static EVENT_LIST_TABLE: EventListTable = EventListTable {
+    unknown: Unknown {
+        query: event_list_query,
+        add_ref: host_count,
+        release: host_count,
+    },
+    count: event_list_count,
+    get: event_list_get,
+    add: event_list_add,
+};
+
+unsafe extern "system" fn event_list_query(
+    this: Object,
+    id: *const Tuid,
+    out: *mut Object,
+) -> TResult {
+    // SAFETY: the plug-in's `queryInterface` arguments.
+    unsafe { host_query(this, id, out, &IID_EVENT_LIST) }
+}
+
+unsafe extern "system" fn event_list_count(this: Object) -> i32 {
+    // SAFETY: `this` is an `EventList` of the block being processed.
+    unsafe { (*this.cast::<EventList>()).count }
+}
+
+unsafe extern "system" fn event_list_get(
+    this: Object,
+    index: i32,
+    out: *mut NoteEventRaw,
+) -> TResult {
+    // SAFETY: as in `event_list_count`; `out` is the plug-in's event to fill.
+    let list = unsafe { &*this.cast::<EventList>() };
+    if index < 0 || index >= list.count || out.is_null() {
+        return FALSE;
+    }
+    // SAFETY: `out` is writable for one event, as the SDK defines.
+    unsafe { *out = list.notes[index as usize] };
+    OK
+}
+
+unsafe extern "system" fn event_list_add(_: Object, _: *const NoteEventRaw) -> TResult {
+    // What the plug-in sends back is not followed yet.
+    FALSE
+}
+
 #[repr(C)]
 struct HostTable {
     unknown: Unknown,
@@ -1169,6 +1272,18 @@ fn library_file(path: &Path) -> Option<PathBuf> {
     libs.into_iter().next()
 }
 
+#[cfg(test)]
+mod note_event_layout_tests {
+    use super::NoteEventRaw;
+
+    #[test]
+    fn a_note_event_has_the_sdk_layout() {
+        // Header (bus, sample offset, ppq, flags, type) then the note's union: 40 bytes.
+        assert_eq!(std::mem::size_of::<NoteEventRaw>(), 40);
+        assert_eq!(std::mem::offset_of!(NoteEventRaw, ppq), 8);
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod x11_tests {
     use super::{
@@ -1569,6 +1684,8 @@ struct Audio {
     out_buses: Vec<BusBuffers>,
     in_changes: Box<Changes>,
     out_changes: Box<Changes>,
+    /// The note events of the next block (written by `process_notes`, cleared after `process`).
+    in_events: Box<EventList>,
     context: Context,
     mono_out: bool,
 }
@@ -2228,6 +2345,7 @@ pub(crate) fn load(path: &Path, id: &str, rate: f64, block: usize) -> Result<Vst
             out_buses: Vec::new(),
             in_changes: Box::new(Changes::new()),
             out_changes: Box::new(Changes::new()),
+            in_events: Box::new(EventList::new()),
             context: std::mem::zeroed(),
             mono_out: outs.first() == Some(&1),
             edits: edits_rx,
@@ -2450,7 +2568,7 @@ impl Backend for Vst3Backend {
             outputs: audio.out_buses.as_mut_ptr(),
             in_changes: std::ptr::from_mut::<Changes>(&mut audio.in_changes).cast(),
             out_changes: std::ptr::from_mut::<Changes>(&mut audio.out_changes).cast(),
-            in_events: std::ptr::null_mut(),
+            in_events: std::ptr::from_mut::<EventList>(&mut *audio.in_events).cast(),
             out_events: std::ptr::null_mut(),
             context: &mut audio.context,
         };
@@ -2459,11 +2577,40 @@ impl Backend for Vst3Backend {
         let result =
             unsafe { (table::<ProcessorTable>(self.processor).process)(self.processor, &mut data) };
         audio.context.continuous_samples += frames as i64;
+        audio.in_events.count = 0;
         if result != OK {
             return;
         }
         left[..frames].copy_from_slice(&audio.output[0][..frames]);
         right[..frames].copy_from_slice(&audio.output[usize::from(!audio.mono_out)][..frames]);
+    }
+
+    fn process_notes(&self, notes: &[crate::NoteEvent]) {
+        // SAFETY: only the audio thread calls this, and never during `process` (see `Shared`).
+        let audio = unsafe { &mut *self.audio.get() };
+        let last = audio.block.saturating_sub(1) as i32;
+        let count = notes.len().min(MAX_CHANGES);
+        for (slot, note) in audio
+            .in_events
+            .notes
+            .iter_mut()
+            .zip(notes.iter().take(count))
+        {
+            *slot = NoteEventRaw {
+                bus: 0,
+                sample_offset: (note.frame as i32).min(last),
+                ppq: 0.0,
+                flags: 0,
+                kind: if note.on { 0 } else { 1 },
+                channel: i16::from(note.channel),
+                pitch: i16::from(note.key),
+                tuning: 0.0,
+                velocity: note.velocity,
+                length: 0,
+                note_id: -1,
+            };
+        }
+        audio.in_events.count = count as i32;
     }
 
     fn main_idle(&self) {
