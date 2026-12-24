@@ -26,6 +26,9 @@ const MAX_STATE: usize = 64 * 1024 * 1024;
 
 const CORE_EVENT_SPACE: u16 = 0;
 const EVENT_PARAM_VALUE: u16 = 5;
+/// `CLAP_EVENT_NOTE_ON` and `CLAP_EVENT_NOTE_OFF` from `clap/events.h`.
+const EVENT_NOTE_ON: u16 = 0;
+const EVENT_NOTE_OFF: u16 = 1;
 const PARAM_IS_STEPPED: u32 = 1 << 0;
 const PARAM_IS_HIDDEN: u32 = 1 << 2;
 const PARAM_IS_READONLY: u32 = 1 << 3;
@@ -235,6 +238,18 @@ struct ParamValueEvent {
     channel: i16,
     key: i16,
     value: f64,
+}
+
+/// CLAP's `clap_event_note`: a note on or off, with the same header as every event.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ClapNote {
+    header: EventHeader,
+    note_id: i32,
+    port_index: i16,
+    channel: i16,
+    key: i16,
+    velocity: f64,
 }
 
 #[repr(C)]
@@ -480,6 +495,11 @@ struct Audio {
     out_buffers: Vec<AudioBuffer>,
     events: [ParamValueEvent; MAX_CHANGES],
     event_count: u32,
+    /// The notes of the block, written by `process_notes` and used by the next `process`.
+    notes: [ClapNote; MAX_CHANGES],
+    /// Notes waiting for the next `process`, and the ones in this block.
+    pending_notes: usize,
+    note_count: u32,
 }
 
 pub(crate) struct ClapBackend {
@@ -631,7 +651,8 @@ unsafe extern "C" fn host_callback(host: *const Host) {
 
 unsafe extern "C" fn events_size(list: *const InputEvents) -> u32 {
     // SAFETY: `ctx` is the `Audio` of the block being processed (set in `process`).
-    unsafe { (*(*list).ctx.cast::<Audio>()).event_count }
+    let audio = unsafe { &*(*list).ctx.cast::<Audio>() };
+    audio.event_count + audio.note_count
 }
 
 unsafe extern "C" fn events_get(list: *const InputEvents, index: u32) -> *const EventHeader {
@@ -639,6 +660,10 @@ unsafe extern "C" fn events_get(list: *const InputEvents, index: u32) -> *const 
     let audio = unsafe { &*(*list).ctx.cast::<Audio>() };
     if index < audio.event_count {
         &audio.events[index as usize].header
+    } else if index < audio.event_count + audio.note_count {
+        // The notes follow the parameter moves (the plug-in wants the list in time order, and
+        // the moves are at the block's start).
+        &audio.notes[(index - audio.event_count) as usize].header
     } else {
         std::ptr::null()
     }
@@ -832,6 +857,22 @@ pub(crate) fn load(path: &Path, id: &str, rate: f64, block: usize) -> Result<Cla
             value: 0.0,
         }; MAX_CHANGES],
         event_count: 0,
+        notes: [ClapNote {
+            header: EventHeader {
+                size: std::mem::size_of::<ClapNote>() as u32,
+                time: 0,
+                space: CORE_EVENT_SPACE,
+                kind: EVENT_NOTE_ON,
+                flags: 0,
+            },
+            note_id: -1,
+            port_index: 0,
+            channel: 0,
+            key: 0,
+            velocity: 0.0,
+        }; MAX_CHANGES],
+        pending_notes: 0,
+        note_count: 0,
     };
     // The first port of each direction carries the strip's sound; a mono port gets the left
     // channel. Every other channel is fed silence or written to the spare buffer.
@@ -1089,6 +1130,7 @@ impl Backend for ClapBackend {
             audio.started = true;
         }
         audio.event_count = 0;
+        audio.note_count = std::mem::take(&mut audio.pending_notes) as u32;
         for (index, norm) in changes {
             if let Some(param) = self.params.get(*index as usize) {
                 let event = &mut audio.events[audio.event_count as usize];
@@ -1140,6 +1182,25 @@ impl Backend for ClapBackend {
         right[..frames].copy_from_slice(&audio.output[usize::from(!mono)][..frames]);
     }
 
+    fn process_notes(&self, notes: &[crate::NoteEvent]) {
+        // SAFETY: only the audio thread calls this, and never during `process` (see `Shared`).
+        let audio = unsafe { &mut *self.audio.get() };
+        let last = audio.block.saturating_sub(1) as u32;
+        let count = notes.len().min(MAX_CHANGES);
+        for (slot, note) in audio.notes.iter_mut().zip(notes.iter().take(count)) {
+            slot.header.time = note.frame.min(last);
+            slot.header.kind = if note.on {
+                EVENT_NOTE_ON
+            } else {
+                EVENT_NOTE_OFF
+            };
+            slot.channel = i16::from(note.channel);
+            slot.key = i16::from(note.key);
+            slot.velocity = f64::from(note.velocity);
+        }
+        audio.pending_notes = count;
+    }
+
     fn reset(&self) {
         if let Some(reset) = self.plugin().reset {
             // SAFETY: `reset` on the audio thread, on an activated plug-in.
@@ -1176,6 +1237,12 @@ impl Drop for ClapBackend {
 mod tests {
     use super::{ClapX11Window, CLAP_X11_API};
     use std::os::raw::c_ulong;
+
+    #[test]
+    fn a_clap_note_has_the_abi_size_of_clap_event_note() {
+        // header (16) + note_id (4) + port (2) + channel (2) + key (2), padded, + velocity (8).
+        assert_eq!(std::mem::size_of::<super::ClapNote>(), 40);
+    }
 
     #[test]
     fn clap_names_the_win32_window_api() {

@@ -159,8 +159,26 @@ impl std::error::Error for Error {}
 /// each format allows.
 // The window methods are used where plug-in windows are hosted (macOS and Linux/X11).
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+/// A MIDI note for an instrument plug-in, for the block it starts in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NoteEvent {
+    /// Frame within the next block, from 0.
+    pub frame: u32,
+    /// Note on (true) or note off (false).
+    pub on: bool,
+    /// MIDI note number, 0 to 127.
+    pub key: u8,
+    /// MIDI channel, 0 to 15.
+    pub channel: u8,
+    /// Velocity from 0 to 1.
+    pub velocity: f32,
+}
+
 pub(crate) trait Backend {
     fn params(&self) -> Vec<ParamInfo>;
+    /// The notes for the next [`Backend::process`] call, sorted by frame. Only instruments take
+    /// notes; the default ignores them.
+    fn process_notes(&self, _notes: &[NoteEvent]) {}
     /// The position (0..=1) of parameter `index` now.
     fn main_param(&self, index: usize) -> f32;
     /// Tells the plug-in's main-thread side about a move (the audio side gets it in `process`).
@@ -456,6 +474,12 @@ impl LocalProcessor {
 
     /// One block in place. `left` and `right` must have the same length, at most the block
     /// size given to [`load`]. No allocation, no lock.
+    /// The MIDI notes for the next [`LocalProcessor::process`] call, sorted by frame. A plug-in
+    /// without note input ignores them. On the audio thread, before `process`.
+    pub fn set_notes(&self, notes: &[NoteEvent]) {
+        self.0.backend.process_notes(notes);
+    }
+
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
         let shared = Arc::as_ptr(&self.0);
         let audio = self.audio();
@@ -677,6 +701,19 @@ impl Instance {
 impl Processor {
     /// One block in place. `left` and `right` must have the same length, at most the block
     /// size given at load. No allocation, no lock.
+    /// The MIDI notes for the next [`Processor::process`] call, sorted by frame. Hosted
+    /// instruments take notes only in process (Windows); other systems ignore them for now.
+    /// On the audio thread, before `process`.
+    pub fn set_notes(&self, notes: &[NoteEvent]) {
+        match &self.0 {
+            ProcessorKind::Local(p) => p.set_notes(notes),
+            #[cfg(unix)]
+            ProcessorKind::Remote(_) => {
+                let _ = notes;
+            }
+        }
+    }
+
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
         match &mut self.0 {
             ProcessorKind::Local(p) => p.process(left, right),
