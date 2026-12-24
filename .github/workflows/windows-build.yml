@@ -1,0 +1,21 @@
+name: Windows build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [feat/windows-plugin-editor]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release app
+        run: cargo build --release -p prowave-app
+      - name: Upload exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: prowave-windows
+          path: target/release/prowave.exe
